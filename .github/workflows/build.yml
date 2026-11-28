@@ -14,6 +14,7 @@ jobs:
 
       - name: Generate Plugin Source & Config
         run: |
+          rm -rf src target pom.xml
           mkdir -p src/main/java/com/strudsen/combat src/main/resources
 
           cat << 'EOF' > src/main/resources/plugin.yml
@@ -87,9 +88,10 @@ jobs:
           import org.bukkit.plugin.java.JavaPlugin;
           import org.bukkit.projectiles.ProjectileSource;
 
+          import java.util.ArrayList;
           import java.util.HashMap;
           import java.util.HashSet;
-          import java.util.Iterator;
+          import java.util.List;
           import java.util.Map;
           import java.util.Set;
           import java.util.UUID;
@@ -112,20 +114,21 @@ jobs:
 
                   Bukkit.getScheduler().runTaskTimer(this, () -> {
                       long now = System.currentTimeMillis();
-                      Iterator> it = combatExpiry.entrySet().iterator();
+                      List<UUID> trackedIds = new ArrayList<>(combatExpiry.keySet());
 
-                      while (it.hasNext()) {
-                          Map.Entry<UUID, Long> entry = it.next();
-                          Player player = Bukkit.getPlayer(entry.getKey());
+                      for (UUID uuid : trackedIds) {
+                          Long expiry = combatExpiry.get(uuid);
+                          if (expiry == null) continue;
 
+                          Player player = Bukkit.getPlayer(uuid);
                           if (player == null || !player.isOnline()) {
-                              it.remove();
+                              combatExpiry.remove(uuid);
                               continue;
                           }
 
-                          long remainingMs = entry.getValue() - now;
+                          long remainingMs = expiry - now;
                           if (remainingMs <= 0) {
-                              it.remove();
+                              combatExpiry.remove(uuid);
                               player.sendActionBar(Component.text("You are no longer in combat.", NamedTextColor.GREEN));
                               player.sendMessage(Component.text("You are no longer in combat! You may now use /home and /rtp.", NamedTextColor.GREEN));
                           } else {
