@@ -85,6 +85,7 @@ jobs:
           import org.bukkit.event.entity.PlayerDeathEvent;
           import org.bukkit.event.player.PlayerCommandPreprocessEvent;
           import org.bukkit.event.player.PlayerQuitEvent;
+          import org.bukkit.event.player.PlayerTeleportEvent;
           import org.bukkit.plugin.java.JavaPlugin;
           import org.bukkit.projectiles.ProjectileSource;
 
@@ -105,7 +106,10 @@ jobs:
 
               private static final Set<String> BLOCKED_COMMANDS = Set.of(
                       "home", "homes", "sethome", "delhome",
-                      "rtp", "rtpqueue", "rtpq"
+                      "rtp", "rtpqueue", "rtpq",
+                      "tpa", "tpahere", "tpaccept", "tpyes", "tpauto", "autotp",
+                      "etpa", "etpahere", "etpaccept",
+                      "spawn", "warp", "back"
               );
 
               @Override
@@ -209,6 +213,27 @@ jobs:
                       player.playSound(player.getLocation(), Sound.ENTITY_VILLAGER_NO, 1f, 1f);
                       player.sendMessage(
                               Component.text("You cannot use /" + baseCommand + " while in combat! Wait ", NamedTextColor.RED)
+                                      .append(Component.text(String.format("%.1fs", remaining), NamedTextColor.GOLD, TextDecoration.BOLD))
+                                      .append(Component.text(".", NamedTextColor.RED))
+                      );
+                  }
+              }
+
+              @EventHandler(priority = EventPriority.HIGHEST, ignoreCancelled = true)
+              public void onCombatTeleport(PlayerTeleportEvent event) {
+                  Player player = event.getPlayer();
+                  if (!isInCombat(player)) return;
+
+                  PlayerTeleportEvent.TeleportCause cause = event.getCause();
+                  // Allow normal PvP movement (ender pearls, chorus fruit, portals, dismount, bed)
+                  // Block ALL plugin/command teleports (friends auto-TP, /autotp, /tpahere, /rtp, /home, etc.)
+                  if (cause == PlayerTeleportEvent.TeleportCause.PLUGIN
+                          || cause == PlayerTeleportEvent.TeleportCause.COMMAND) {
+                      event.setCancelled(true);
+                      double remaining = getRemainingSeconds(player);
+                      player.playSound(player.getLocation(), Sound.ENTITY_VILLAGER_NO, 1f, 1f);
+                      player.sendMessage(
+                              Component.text("Teleport blocked while in combat! Wait ", NamedTextColor.RED)
                                       .append(Component.text(String.format("%.1fs", remaining), NamedTextColor.GOLD, TextDecoration.BOLD))
                                       .append(Component.text(".", NamedTextColor.RED))
                       );
