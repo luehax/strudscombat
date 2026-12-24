@@ -19,7 +19,7 @@ jobs:
 
           cat << 'EOF' > src/main/resources/plugin.yml
           name: StrudsCombat
-          version: 1.1.0
+          version: 1.1.1
           main: com.strudsen.combat.StrudsCombat
           api-version: '1.21'
           description: 15-second PvP combat tagger with per-opponent kill-clear, 25-block proximity check, and Crystal PvP attribution
@@ -33,7 +33,7 @@ jobs:
               <modelVersion>4.0.0</modelVersion>
               <groupId>com.strudsen</groupId>
               <artifactId>StrudsCombat</artifactId>
-              <version>1.1.0</version>
+              <version>1.1.1</version>
               <packaging>jar</packaging>
               <properties>
                   <maven.compiler.source>21</maven.compiler.source>
@@ -163,7 +163,7 @@ jobs:
                       }
                   }, 5L, 5L);
 
-                  getLogger().info("StrudsCombat v1.1.0 enabled! Per-opponent kill-clear (25-block check) & Crystal PvP tagging active.");
+                  getLogger().info("StrudsCombat v1.1.1 enabled! Per-opponent kill-clear (25-block check) & Crystal PvP tagging active.");
               }
 
               @EventHandler(priority = EventPriority.MONITOR, ignoreCancelled = true)
@@ -348,7 +348,6 @@ jobs:
                   clearCombatState(sid);
                   survivor.playSound(survivor.getLocation(), Sound.ENTITY_EXPERIENCE_ORB_PICKUP, 0.8f, 1.35f);
                   survivor.sendActionBar(Component.text("✦ Fight Won — Combat Cleared!", NamedTextColor.GREEN, TextDecoration.BOLD));
-                  survivor.sendMessage(Component.text("✦ Fight won! No enemies within 25 blocks — your combat timer has been cleared.", NamedTextColor.GREEN));
               }
 
               @EventHandler(priority = EventPriority.LOWEST, ignoreCancelled = true)
@@ -464,5 +463,5 @@ jobs:
       - name: Upload Plugin JAR
         uses: actions/upload-artifact@v4
         with:
-          name: StrudsCombat-1.1.0
-          path: target/StrudsCombat-1.1.0.jar
+          name: StrudsCombat-1.1.1
+          path: target/StrudsCombat-1.1.1.jar
