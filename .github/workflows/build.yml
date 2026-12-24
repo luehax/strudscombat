@@ -1,4 +1,4 @@
-name: Build StrudsCombat JAR
+aaaaaaaname: Build StrudsCombat JAR
 on:
   push:
   workflow_dispatch:
@@ -19,11 +19,11 @@ jobs:
 
           cat << 'EOF' > src/main/resources/plugin.yml
           name: StrudsCombat
-          version: 1.0.0
+          version: 1.1.0
           main: com.strudsen.combat.StrudsCombat
           api-version: '1.21'
-          description: 15-second PvP combat tagger that blocks /home and /rtp commands
-          softdepend: [StrudsHomes, StrudsRTP]
+          description: 15-second PvP combat tagger with per-opponent kill-clear, 25-block proximity check, and Crystal PvP attribution
+          softdepend: [StrudsHomes, StrudsRTP, StrudSMPCore, StrudFriends]
           EOF
 
           cat << 'EOF' > pom.xml
@@ -33,7 +33,7 @@ jobs:
               <modelVersion>4.0.0</modelVersion>
               <groupId>com.strudsen</groupId>
               <artifactId>StrudsCombat</artifactId>
-              <version>1.0.0</version>
+              <version>1.1.0</version>
               <packaging>jar</packaging>
               <properties>
                   <maven.compiler.source>21</maven.compiler.source>
@@ -73,7 +73,9 @@ jobs:
           import net.kyori.adventure.text.format.NamedTextColor;
           import net.kyori.adventure.text.format.TextDecoration;
           import org.bukkit.Bukkit;
+          import org.bukkit.GameMode;
           import org.bukkit.Sound;
+          import org.bukkit.entity.EnderCrystal;
           import org.bukkit.entity.Entity;
           import org.bukkit.entity.Player;
           import org.bukkit.entity.Projectile;
@@ -86,13 +88,18 @@ jobs:
           import org.bukkit.event.player.PlayerCommandPreprocessEvent;
           import org.bukkit.event.player.PlayerQuitEvent;
           import org.bukkit.event.player.PlayerTeleportEvent;
+          import org.bukkit.metadata.MetadataValue;
+          import org.bukkit.plugin.Plugin;
           import org.bukkit.plugin.java.JavaPlugin;
           import org.bukkit.projectiles.ProjectileSource;
 
+          import java.lang.reflect.Method;
           import java.util.ArrayList;
           import java.util.HashMap;
           import java.util.HashSet;
+          import java.util.Iterator;
           import java.util.List;
+          import java.util.Locale;
           import java.util.Map;
           import java.util.Set;
           import java.util.UUID;
@@ -100,8 +107,16 @@ jobs:
           public class StrudsCombat extends JavaPlugin implements Listener {
 
               private static final long COMBAT_DURATION_MS = 15_000L;
+              private static final long NEARBY_ENEMY_COOLDOWN_MS = 5_000L;
+              private static final double KILL_CLEAR_SAFE_RADIUS = 25.0;
+              private static final double KILL_CLEAR_SAFE_RADIUS_SQ = KILL_CLEAR_SAFE_RADIUS * KILL_CLEAR_SAFE_RADIUS;
 
+              // Per-player overall combat expiry (ms)
               private final Map<UUID, Long> combatExpiry = new HashMap<>();
+              // Per-opponent tracking: player UUID -> (opponent UUID -> tag expiry ms)
+              private final Map<UUID, Map<UUID, Long>> activeOpponents = new HashMap<>();
+              // Crystal PvP attribution: crystal entity UUID -> player who detonated it
+              private final Map<UUID, UUID> crystalDetonators = new HashMap<>();
               private final Set<UUID> combatLoggedPlayers = new HashSet<>();
 
               private static final Set<String> BLOCKED_COMMANDS = Set.of(
@@ -124,29 +139,42 @@ jobs:
                           Long expiry = combatExpiry.get(uuid);
                           if (expiry == null) continue;
 
+                          pruneExpiredOpponents(uuid, now);
+
                           Player player = Bukkit.getPlayer(uuid);
                           if (player == null || !player.isOnline()) {
-                              combatExpiry.remove(uuid);
+                              clearCombatState(uuid);
                               continue;
                           }
 
                           long remainingMs = expiry - now;
-                          if (remainingMs <= 0) {
-                              combatExpiry.remove(uuid);
+                          if (remainingMs <= 0L) {
+                              clearCombatState(uuid);
                               player.sendActionBar(Component.text("You are no longer in combat.", NamedTextColor.GREEN));
                               player.sendMessage(Component.text("You are no longer in combat! You may now use /home and /rtp.", NamedTextColor.GREEN));
                           } else {
                               double secondsLeft = remainingMs / 1000.0;
                               player.sendActionBar(
                                       Component.text("In Combat: ", NamedTextColor.RED, TextDecoration.BOLD)
-                                              .append(Component.text(String.format("%.1fs", secondsLeft), NamedTextColor.GOLD, TextDecoration.BOLD))
+                                              .append(Component.text(String.format(Locale.US, "%.1fs", secondsLeft), NamedTextColor.GOLD, TextDecoration.BOLD))
                                               .append(Component.text(" (Do not log out!)", NamedTextColor.GRAY).decoration(TextDecoration.BOLD, false))
                               );
                           }
                       }
                   }, 5L, 5L);
 
-                  getLogger().info("StrudsCombat enabled! 15-second PvP combat tag & instant combat-log kill active.");
+                  getLogger().info("StrudsCombat v1.1.0 enabled! Per-opponent kill-clear (25-block check) & Crystal PvP tagging active.");
+              }
+
+              @EventHandler(priority = EventPriority.MONITOR, ignoreCancelled = true)
+              public void onCrystalHit(EntityDamageByEntityEvent event) {
+                  if (!(event.getEntity() instanceof EnderCrystal crystal)) return;
+                  Player hitter = resolveAttacker(event.getDamager());
+                  if (hitter != null) {
+                      UUID crystalId = crystal.getUniqueId();
+                      crystalDetonators.put(crystalId, hitter.getUniqueId());
+                      Bukkit.getScheduler().runTaskLater(this, () -> crystalDetonators.remove(crystalId), 20L);
+                  }
               }
 
               @EventHandler(priority = EventPriority.MONITOR, ignoreCancelled = true)
@@ -158,8 +186,7 @@ jobs:
                       return;
                   }
 
-                  tagPlayer(victim);
-                  tagPlayer(attacker);
+                  tagPair(attacker, victim);
               }
 
               private Player resolveAttacker(Entity damager) {
@@ -178,12 +205,28 @@ jobs:
                           return player;
                       }
                   }
+                  if (damager instanceof EnderCrystal crystal) {
+                      UUID detId = crystalDetonators.get(crystal.getUniqueId());
+                      if (detId != null) {
+                          return Bukkit.getPlayer(detId);
+                      }
+                  }
                   return null;
               }
 
-              private void tagPlayer(Player player) {
+              private void tagPair(Player a, Player b) {
+                  long expiresAt = System.currentTimeMillis() + COMBAT_DURATION_MS;
+                  tagPlayerAgainst(a, b.getUniqueId(), expiresAt);
+                  tagPlayerAgainst(b, a.getUniqueId(), expiresAt);
+              }
+
+              private void tagPlayerAgainst(Player player, UUID opponentId, long expiresAt) {
+                  UUID pid = player.getUniqueId();
                   boolean wasAlreadyInCombat = isInCombat(player);
-                  combatExpiry.put(player.getUniqueId(), System.currentTimeMillis() + COMBAT_DURATION_MS);
+
+                  long prevOverall = combatExpiry.getOrDefault(pid, 0L);
+                  combatExpiry.put(pid, Math.max(prevOverall, expiresAt));
+                  activeOpponents.computeIfAbsent(pid, k -> new HashMap<>()).put(opponentId, expiresAt);
 
                   if (!wasAlreadyInCombat) {
                       player.playSound(player.getLocation(), Sound.BLOCK_NOTE_BLOCK_BASS, 1f, 0.8f);
@@ -195,6 +238,119 @@ jobs:
                   }
               }
 
+              private void pruneExpiredOpponents(UUID playerId, long now) {
+                  Map<UUID, Long> oppMap = activeOpponents.get(playerId);
+                  if (oppMap == null) return;
+                  oppMap.entrySet().removeIf(e -> e.getValue() <= now);
+                  if (oppMap.isEmpty()) {
+                      activeOpponents.remove(playerId);
+                  }
+              }
+
+              private void clearCombatState(UUID playerId) {
+                  combatExpiry.remove(playerId);
+                  activeOpponents.remove(playerId);
+              }
+
+              private boolean isVanished(Player p) {
+                  if (p == null) return false;
+                  for (MetadataValue meta : p.getMetadata("vanished")) {
+                      if (meta.asBoolean()) return true;
+                  }
+                  return false;
+              }
+
+              private boolean isFriend(UUID owner, UUID other) {
+                  if (owner.equals(other)) return true;
+                  Plugin core = Bukkit.getPluginManager().getPlugin("StrudSMPCore");
+                  if (core != null && core.isEnabled()) {
+                      try {
+                          Method m = core.getClass().getMethod("isFriend", UUID.class, UUID.class);
+                          Object res = m.invoke(core, owner, other);
+                          if (res instanceof Boolean b && b) return true;
+                      } catch (Throwable ignored) {}
+                  }
+                  Plugin fr = Bukkit.getPluginManager().getPlugin("StrudFriends");
+                  if (fr != null && fr.isEnabled()) {
+                      try {
+                          Method m = fr.getClass().getMethod("isFollowing", UUID.class, UUID.class);
+                          Object res = m.invoke(fr, owner, other);
+                          if (res instanceof Boolean b && b) return true;
+                      } catch (Throwable ignored) {}
+                  }
+                  return false;
+              }
+
+              private boolean hasNearbyNonFriendPlayer(Player player, UUID ignoreDeadId) {
+                  if (player == null || !player.isOnline() || player.getWorld() == null) return false;
+                  UUID pid = player.getUniqueId();
+                  for (Player other : player.getWorld().getPlayers()) {
+                      if (!other.isOnline() || other.isDead()) continue;
+                      UUID oid = other.getUniqueId();
+                      if (oid.equals(pid) || oid.equals(ignoreDeadId)) continue;
+                      if (other.getGameMode() == GameMode.SPECTATOR || other.getGameMode() == GameMode.CREATIVE) continue;
+                      if (isVanished(other)) continue;
+                      if (isFriend(pid, oid)) continue;
+                      if (other.getLocation().distanceSquared(player.getLocation()) <= KILL_CLEAR_SAFE_RADIUS_SQ) {
+                          return true;
+                      }
+                  }
+                  return false;
+              }
+
+              private void handleOpponentDefeated(Player survivor, UUID deadId, long now) {
+                  UUID sid = survivor.getUniqueId();
+                  pruneExpiredOpponents(sid, now);
+
+                  Map<UUID, Long> oppMap = activeOpponents.get(sid);
+                  if (oppMap == null || !oppMap.containsKey(deadId)) {
+                      // Killing a random player/alt who was NOT actively fighting you will NOT clear an unrelated fight
+                      return;
+                  }
+
+                  oppMap.remove(deadId);
+
+                  // Check if any OTHER active attackers remain
+                  long maxRemainingExpiry = 0L;
+                  for (long exp : oppMap.values()) {
+                      if (exp > maxRemainingExpiry) maxRemainingExpiry = exp;
+                  }
+
+                  if (maxRemainingExpiry > now) {
+                      combatExpiry.put(sid, maxRemainingExpiry);
+                      double sec = (maxRemainingExpiry - now) / 1000.0;
+                      survivor.sendMessage(
+                              Component.text("Kill confirmed! ", NamedTextColor.GREEN)
+                                      .append(Component.text("You still have another active attacker — ", NamedTextColor.YELLOW))
+                                      .append(Component.text(String.format(Locale.US, "%.1fs", sec), NamedTextColor.GOLD, TextDecoration.BOLD))
+                                      .append(Component.text(" remaining.", NamedTextColor.YELLOW))
+                      );
+                      return;
+                  }
+
+                  // All active opponents are defeated — run 25-block proximity check for third-party non-friends
+                  activeOpponents.remove(sid);
+                  if (hasNearbyNonFriendPlayer(survivor, deadId)) {
+                      long currentExpiry = combatExpiry.getOrDefault(sid, now);
+                      long cappedExpiry = Math.min(currentExpiry, now + NEARBY_ENEMY_COOLDOWN_MS);
+                      combatExpiry.put(sid, cappedExpiry);
+                      double sec = Math.max(0.0, (cappedExpiry - now) / 1000.0);
+                      survivor.sendMessage(
+                              Component.text("Kill confirmed! ", NamedTextColor.GREEN)
+                                      .append(Component.text("Another player is within 25 blocks — combat timer reduced to ", NamedTextColor.YELLOW))
+                                      .append(Component.text(String.format(Locale.US, "%.1fs", sec), NamedTextColor.GOLD, TextDecoration.BOLD))
+                                      .append(Component.text(".", NamedTextColor.YELLOW))
+                      );
+                      return;
+                  }
+
+                  // Clear! No active attackers & no non-friends within 25 blocks
+                  clearCombatState(sid);
+                  survivor.playSound(survivor.getLocation(), Sound.ENTITY_EXPERIENCE_ORB_PICKUP, 0.8f, 1.35f);
+                  survivor.sendActionBar(Component.text("✦ Fight Won — Combat Cleared!", NamedTextColor.GREEN, TextDecoration.BOLD));
+                  survivor.sendMessage(Component.text("✦ Fight won! No enemies within 25 blocks — your combat timer has been cleared.", NamedTextColor.GREEN));
+              }
+
               @EventHandler(priority = EventPriority.LOWEST, ignoreCancelled = true)
               public void onCommandPreprocess(PlayerCommandPreprocessEvent event) {
                   Player player = event.getPlayer();
@@ -203,7 +359,7 @@ jobs:
                   String raw = event.getMessage().trim();
                   if (!raw.startsWith("/")) return;
 
-                  String firstWord = raw.substring(1).split("\\s+")[0].toLowerCase();
+                  String firstWord = raw.substring(1).split("\\s+")[0].toLowerCase(Locale.ROOT);
                   int colonIndex = firstWord.indexOf(':');
                   String baseCommand = (colonIndex != -1) ? firstWord.substring(colonIndex + 1) : firstWord;
 
@@ -213,7 +369,7 @@ jobs:
                       player.playSound(player.getLocation(), Sound.ENTITY_VILLAGER_NO, 1f, 1f);
                       player.sendMessage(
                               Component.text("You cannot use /" + baseCommand + " while in combat! Wait ", NamedTextColor.RED)
-                                      .append(Component.text(String.format("%.1fs", remaining), NamedTextColor.GOLD, TextDecoration.BOLD))
+                                      .append(Component.text(String.format(Locale.US, "%.1fs", remaining), NamedTextColor.GOLD, TextDecoration.BOLD))
                                       .append(Component.text(".", NamedTextColor.RED))
                       );
                   }
@@ -234,7 +390,7 @@ jobs:
                       player.playSound(player.getLocation(), Sound.ENTITY_VILLAGER_NO, 1f, 1f);
                       player.sendMessage(
                               Component.text("Teleport blocked while in combat! Wait ", NamedTextColor.RED)
-                                      .append(Component.text(String.format("%.1fs", remaining), NamedTextColor.GOLD, TextDecoration.BOLD))
+                                      .append(Component.text(String.format(Locale.US, "%.1fs", remaining), NamedTextColor.GOLD, TextDecoration.BOLD))
                                       .append(Component.text(".", NamedTextColor.RED))
                       );
                   }
@@ -242,14 +398,30 @@ jobs:
 
               @EventHandler(priority = EventPriority.HIGHEST)
               public void onPlayerDeath(PlayerDeathEvent event) {
-                  Player player = event.getEntity();
-                  combatExpiry.remove(player.getUniqueId());
+                  Player dead = event.getEntity();
+                  UUID deadId = dead.getUniqueId();
+                  long now = System.currentTimeMillis();
 
-                  if (combatLoggedPlayers.remove(player.getUniqueId())) {
+                  clearCombatState(deadId);
+
+                  // Clear dead player from every surviving combatant's active opponent list (handles melee, bow, crystal, anchor & combat-log kills)
+                  List<UUID> combatants = new ArrayList<>(activeOpponents.keySet());
+                  for (UUID survivorId : combatants) {
+                      if (survivorId.equals(deadId)) continue;
+                      Player survivor = Bukkit.getPlayer(survivorId);
+                      if (survivor != null && survivor.isOnline() && !survivor.isDead()) {
+                          handleOpponentDefeated(survivor, deadId, now);
+                      } else {
+                          Map<UUID, Long> oppMap = activeOpponents.get(survivorId);
+                          if (oppMap != null) oppMap.remove(deadId);
+                      }
+                  }
+
+                  if (combatLoggedPlayers.remove(deadId)) {
                       event.setKeepInventory(false);
                       event.setKeepLevel(false);
                       event.deathMessage(
-                              Component.text(player.getName() + " combat logged and was slain!", NamedTextColor.RED, TextDecoration.BOLD)
+                              Component.text(dead.getName() + " combat logged and was slain!", NamedTextColor.RED, TextDecoration.BOLD)
                       );
                   }
               }
@@ -258,11 +430,13 @@ jobs:
               public void onPlayerQuit(PlayerQuitEvent event) {
                   Player player = event.getPlayer();
                   if (isInCombat(player)) {
-                      combatExpiry.remove(player.getUniqueId());
+                      clearCombatState(player.getUniqueId());
                       combatLoggedPlayers.add(player.getUniqueId());
 
                       player.getWorld().strikeLightningEffect(player.getLocation());
                       player.setHealth(0.0);
+                  } else {
+                      clearCombatState(player.getUniqueId());
                   }
               }
 
@@ -270,7 +444,7 @@ jobs:
                   Long expiry = combatExpiry.get(player.getUniqueId());
                   if (expiry == null) return false;
                   if (System.currentTimeMillis() >= expiry) {
-                      combatExpiry.remove(player.getUniqueId());
+                      clearCombatState(player.getUniqueId());
                       return false;
                   }
                   return true;
@@ -290,5 +464,5 @@ jobs:
       - name: Upload Plugin JAR
         uses: actions/upload-artifact@v4
         with:
-          name: StrudsCombat-1.0.0
-          path: target/StrudsCombat-1.0.0.jar
+          name: StrudsCombat-1.1.0
+          path: target/StrudsCombat-1.1.0.jar
